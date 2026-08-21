@@ -25,6 +25,9 @@ MIN_MOVE = 2              # ขยับน้อยกว่านี้ (พ�
 JUMP_LIMIT = 200          # กระโดดเกินนี้ในเฟรมเดียว = เริ่มเส้นใหม่
 DETECT_WIDTH = 640        # ความกว้างภาพที่ส่งเข้าโมเดล (ย่อลงเพื่อความเร็ว)
 READ_RETRY = 30           # ยอมให้อ่านภาพจากกล้องพลาดติดกันได้กี่เฟรมก่อนเลิก
+REOPEN_TRIES = 5          # ถ้ากล้องหยุดส่งภาพ จะลองต่อใหม่กี่ครั้งก่อนยอมแพ้
+REOPEN_DELAY = 1.0        # วินาทีที่รอก่อนลองครั้งแรก (ครั้งถัดไปรอเป็นสองเท่า)
+WARMUP_READS = 10         # จำนวนครั้งที่ลองอ่านหลังเปิดกล้องใหม่ ก่อนถือว่าไม่สำเร็จ
 
 HELP_AUTO_HIDE = 10       # วินาที ก่อนซ่อนคำแนะนำอัตโนมัติ
 WINDOW = "DrawVision - Air Drawing"
@@ -32,10 +35,13 @@ WINDOW = "DrawVision - Air Drawing"
 
 class AirDrawApp:
     def __init__(self, cam_index=0, width=1280, height=720, mirror=True, show_skeleton=True):
+        self._cam_index = cam_index
         self.cap = _open_camera(cam_index, width, height)
-        ok, frame = self.cap.read()
+        ok, frame = _first_frame(self.cap)
         if not ok:
-            raise RuntimeError("อ่านภาพจากกล้องไม่ได้ — ตรวจสอบสิทธิ์การเข้าถึงกล้อง")
+            raise RuntimeError(
+                "เปิดกล้องได้แต่ไม่ส่งภาพออกมา\n"
+                "         ลองปิดแอปอื่นที่ใช้กล้องอยู่ (Zoom, Meet, Photo Booth) แล้วรันใหม่")
 
         # กล้องมักไม่ให้ความละเอียดตามที่ขอ (เช่นขอ 720p แต่ได้ 1080p)
         # จึงย่อเองให้คงที่ ทั้งเร็วขึ้นและทำให้เลย์เอาต์ UI แน่นอน
@@ -80,8 +86,11 @@ class AirDrawApp:
                 # เว็บแคมสะดุดเป็นบางเฟรมเป็นเรื่องปกติ ยอมพลาดได้หลายเฟรมก่อนจะยอมแพ้
                 misses += 1
                 if misses > READ_RETRY:
-                    reason = f"กล้องหยุดส่งภาพ (อ่านพลาด {misses} เฟรมติด)"
-                    break
+                    # กล้องอาจถูกแอปอื่นแย่งไปหรือหลุดชั่วคราว ลองต่อใหม่ก่อนยอมแพ้
+                    if not self._reopen_camera():
+                        reason = f"กล้องหยุดส่งภาพและต่อใหม่ไม่สำเร็จ (พลาด {misses} เฟรมติด)"
+                        break
+                    misses = 0
                 cv2.waitKey(10)
                 continue
             misses = 0
@@ -102,7 +111,34 @@ class AirDrawApp:
                 break
 
         print(f"ออกจากโปรแกรม: {reason} (เล่นไป {frames} เฟรม)")
+        self.canvas.end_stroke()
+        if self.canvas.strokes:
+            print(f"เซฟงานที่วาดไว้อัตโนมัติ: {self.canvas.save()}")
         self.close()
+
+    def _reopen_camera(self):
+        """ปิดแล้วเปิดกล้องใหม่ คืน True ถ้ากลับมาอ่านภาพได้
+
+        รอนานขึ้นเรื่อย ๆ ในแต่ละครั้ง เพราะถ้าสาเหตุคือเครื่อง sleep หรือปิดฝา
+        กล้องจะยังไม่พร้อมภายในเสี้ยววินาที และหลังเปิดกล้องใหม่ต้องเผื่อเวลา
+        ให้มันเริ่มส่งเฟรมแรกด้วย อ่านพลาดครั้งเดียวยังสรุปไม่ได้ว่าล้มเหลว
+        """
+        delay = REOPEN_DELAY
+        for attempt in range(1, REOPEN_TRIES + 1):
+            print(f"กล้องหยุดส่งภาพ — รอ {delay:.0f}s แล้วต่อใหม่ครั้งที่ {attempt}/{REOPEN_TRIES}")
+            self.cap.release()
+            _wait(delay)
+            delay *= 2
+            try:
+                self.cap = _open_camera(self._cam_index, self.w, self.h)
+            except RuntimeError:
+                print("   เปิดกล้องไม่ได้ (ยังถูกใช้งานอยู่หรือยังไม่พร้อม)")
+                continue
+            if _first_frame(self.cap)[0]:
+                print(f"   ต่อกล้องใหม่สำเร็จในครั้งที่ {attempt}")
+                return True
+            print("   เปิดได้แต่ยังไม่ส่งภาพ")
+        return False
 
     def _prepare(self, frame):
         if frame.shape[1] != self.w or frame.shape[0] != self.h:
@@ -271,11 +307,44 @@ def _window_closed(name):
         return True
 
 
+def _wait(seconds):
+    """รอตามเวลาที่กำหนด โดยยังปั๊ม event ให้หน้าต่างไม่ค้าง
+
+    ใช้ time.sleep เป็นตัวจับเวลา ไม่พึ่ง waitKey เพราะบน macOS ตอนไม่มีหน้าต่าง
+    waitKey ใช้เวลาต่อครั้งนานผิดปกติ ทำให้รอเกินที่สั่งไปหลายสิบเท่า
+    """
+    end = time.time() + seconds
+    has_window = not _window_closed(WINDOW)
+    while True:
+        remaining = end - time.time()
+        if remaining <= 0:
+            return
+        if has_window:
+            cv2.waitKey(1)
+        time.sleep(min(0.03, remaining))
+
+
 def _fit_size(src_w, src_h, target_w):
     """ขนาดที่ใช้จริง — ย่อลงมาที่ target_w โดยคงอัตราส่วนเดิมของกล้อง"""
     if src_w <= target_w:
         return src_w, src_h
     return target_w, int(round(src_h * target_w / src_w))
+
+
+def _first_frame(cap, tries=WARMUP_READS):
+    """อ่านเฟรมแรกโดยเผื่อเวลาให้กล้องอุ่นเครื่อง
+
+    AVFoundation บน macOS มักเปิดกล้องสำเร็จแต่ยังไม่ส่งเฟรมทันที
+    ถ้าตัดสินจากการอ่านครั้งเดียวจะเข้าใจผิดว่ากล้องใช้ไม่ได้
+    """
+    for i in range(tries):
+        ok, frame = cap.read()
+        if ok:
+            if i:
+                print(f"กล้องเริ่มส่งภาพหลังลองอ่าน {i + 1} ครั้ง")
+            return True, frame
+        _wait(0.2)
+    return False, None
 
 
 def _open_camera(index, width, height):
